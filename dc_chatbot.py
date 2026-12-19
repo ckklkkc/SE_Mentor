@@ -5,7 +5,7 @@ used, so normal QA and quiz startup remain independent from conversion models.
 """
 
 import discord
-import asyncio, os
+import asyncio, os, re
 import logging
 from functools import partial
 from concurrent.futures import ThreadPoolExecutor
@@ -45,6 +45,108 @@ cc = OpenCC('s2twp')
 executor = ThreadPoolExecutor(max_workers=15)
 document_ingest_semaphore = asyncio.Semaphore(2)
 logger = logging.getLogger(__name__)
+
+VERIFIED_ROLE_NAME = "已驗證"                        #Bot要尋找及管理的Discord身分組名稱
+
+STUDENT_DISPLAY_NAME_PATTERN = re.compile(          #設定暱稱格式
+    r"^\d{8}_[\u3400-\u4DBF\u4E00-\u9FFF]{2,10}$"
+)
+
+README_URL = "https://github.com/ckklkkc/SE_Mentor#readme"
+
+
+def is_valid_student_display_name(display_name: str) -> bool:       #檢查名稱是否合格
+    """檢查是否為：8 位數學號＋中文姓名。"""
+    return bool(
+        STUDENT_DISPLAY_NAME_PATTERN.fullmatch(display_name)
+    )
+
+async def sync_verified_role(
+    member: discord.Member,
+    *,
+    notify_invalid: bool = False,
+) -> bool:
+    """依伺服器顯示名稱新增或移除「已驗證」身分組。"""
+
+    verified_role = discord.utils.get(          #尋找「已驗證」身分組
+        member.guild.roles,
+        name=VERIFIED_ROLE_NAME,
+    )
+
+    if verified_role is None:
+        logger.error(
+            "伺服器中找不到「%s」身分組",
+            VERIFIED_ROLE_NAME,
+        )
+        return False
+
+    #取得目前驗證狀態
+    is_valid = is_valid_student_display_name(
+        member.display_name
+    )
+    has_verified_role = verified_role in member.roles       #檢查學生目前是否已經擁有「已驗證」身分組。
+    removed_role = False
+
+    try:
+        if is_valid and not has_verified_role:              #當學生名稱格式正確；但還沒有「已驗證」身分組，Bot就會新增「已驗證」身分組。
+            await member.add_roles(
+                verified_role,
+                reason="學生伺服器名稱格式驗證通過",
+            )
+
+            logger.info(
+                "已授予驗證身分組：%s（%s）",
+                member.display_name,
+                member.id,
+            )
+
+        elif not is_valid and has_verified_role:            #當學生名稱格式錯誤但原本擁有「已驗證」，Bot 就會移除「已驗證」身分組
+            await member.remove_roles(
+                verified_role,
+                reason="學生伺服器名稱格式不符合規定",
+            )
+            removed_role = True
+
+            logger.info(
+                "已移除驗證身分組：%s（%s）",
+                member.display_name,
+                member.id,
+            )
+
+    except discord.Forbidden:
+        logger.error(
+            "無法修改 %s 的身分組；請確認 Bot 具有管理身分組權限，"
+            "且 Bot 身分組位於「已驗證」上方",
+            member.id,
+        )
+        return is_valid
+
+    except discord.HTTPException:
+        logger.exception(
+            "更新使用者 %s 的驗證身分組失敗",
+            member.id,
+        )
+        return is_valid
+
+    # 改名不合格時通知；Bot 重啟時只通知確實被移除身分組的人，
+    # 避免每次重啟都重複私訊原本就未驗證的學生。
+    if not is_valid and (notify_invalid or removed_role):
+        try:
+            await member.send(
+                "你的伺服器暱稱格式不符合規定，因此目前沒有"
+                "「已驗證」身分組。\n\n"
+                "請將伺服器暱稱改成：`學號_姓名`\n"
+                "例如：`01157051_王曉明`\n\n"
+                f"詳細說明：{README_URL}"
+            )
+        except discord.Forbidden:
+            logger.warning(
+                "無法私訊名稱格式錯誤的使用者 %s",
+                member.id,
+            )
+
+    return is_valid
+
 # 把同步阻塞函式包成 async，避免卡住 event loop
 async def run_blocking(func, *args, **kwargs):
     loop = asyncio.get_running_loop()
@@ -52,6 +154,8 @@ async def run_blocking(func, *args, **kwargs):
 
 async def _authorized_project_student(
     discord_id: int,
+    *,
+    notify_invalid_name: bool = False,
 ) -> tuple[StudentProfile | None, str | None]:
     """從指定 Discord 伺服器取得最新組別，再同步 MongoDB。"""
 
@@ -109,12 +213,20 @@ async def _authorized_project_student(
         student = StudentProfile(
             discord_id=member.id,
             name=member.name,
+            display_name=member.display_name,
         )
 
+    # 同步 Discord ID 對應的帳號名稱、伺服器顯示名稱及組別。
     student.name = member.name
+    student.display_name = member.display_name
     student.group = group
     await student.save()
 
+    # 根據伺服器顯示名稱管理「已驗證」身分組。
+    await sync_verified_role(
+        member,
+        notify_invalid=notify_invalid_name,
+    )
     return student, group
 
 QUIZ_MODE_LABELS = {
@@ -1000,6 +1112,35 @@ async def on_ready():
     )
 
 @bot.event
+async def on_member_update(
+    before: discord.Member,
+    after: discord.Member,
+):
+    if after.bot:
+        return
+
+    if after.guild.id != config.ROLE_SYNC_GUILD_ID:
+        return
+
+    display_name_changed = (
+        before.display_name != after.display_name
+    )
+    roles_changed = before.roles != after.roles
+
+    if not display_name_changed and not roles_changed:
+        return
+
+    try:
+        await _authorized_project_student(
+            after.id,
+            notify_invalid_name=display_name_changed,
+        )
+    except Exception:
+        logger.exception(
+            "同步成員 %s 的名稱與身分組失敗",
+            after.id,
+        )
+
 @bot.event
 async def on_member_join(member):
     if member.bot:
@@ -1011,7 +1152,8 @@ async def on_member_join(member):
     print(f"{member.name} has joined the server!")
 
     student, group = await _authorized_project_student(
-        member.id
+        member.id,
+        notify_invalid_name=True,
     )
 
     if student is None:

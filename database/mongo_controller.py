@@ -181,6 +181,7 @@ class StudentProfile(Document):
   """學生基本資訊"""
   discord_id: int
   name: str
+  display_name: str | None = None                             #伺服器暱稱，例如:01157123_王筱寧
   group:  str | None = None
   joined_at: datetime = Field(default_factory=datetime.now)
   
